@@ -1,0 +1,26 @@
+[Unit]
+Description=Syncthing Timestamp Watcher - Fix directory times after sync
+After=syncthing@harold.service
+Requires=syncthing@harold.service
+
+[Service]
+Type=simple
+User=harold
+Group=harold
+WorkingDirectory=/home/harold/Projects/project-hub
+ExecStart=/usr/bin/python3 /home/harold/Projects/project-hub/syncthing-timestamp-watcher.py -d 10
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+# Security settings
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/harold
+ProtectHome=read-only
+ReadWritePaths=/home/harold/Media /home/harold/xplat /home/harold/Obsidian /home/harold/Sync /home/harold/Projects /home/harold/ai /home/harold/Downloads
+
+[Install]
+WantedBy=default.target
