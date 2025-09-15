@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 Watch Syncthing events and fix directory timestamps after sync completes.
+Fixed version with memory leak prevention.
 """
 
 import os
@@ -11,6 +12,7 @@ import signal
 import argparse
 import requests
 import subprocess
+import gc  # For garbage collection
 from pathlib import Path
 from datetime import datetime
 from collections import defaultdict
@@ -21,11 +23,13 @@ class SyncthingWatcher:
         self.api_url = api_url
         self.delay = delay
         self.last_event_id = 0
-        self.session = requests.Session()
-        self.session.headers.update({'X-API-Key': api_key})
         self.running = True
         self.pending_fixes = defaultdict(float)  # folder_id -> last_event_time
         self.folder_paths = {}
+        self.events_processed = 0  # Track events for periodic cleanup
+        
+        # Don't keep a persistent session - create new ones as needed
+        self.headers = {'X-API-Key': api_key}
         
         # Load folder configuration
         self.load_folders()
@@ -33,9 +37,12 @@ class SyncthingWatcher:
     def load_folders(self):
         """Load folder configuration from Syncthing."""
         try:
-            response = self.session.get(f"{self.api_url}/rest/config/folders")
-            response.raise_for_status()
-            folders = response.json()
+            # Create temporary session for this request
+            with requests.Session() as session:
+                session.headers.update(self.headers)
+                response = session.get(f"{self.api_url}/rest/config/folders")
+                response.raise_for_status()
+                folders = response.json()
             
             for folder in folders:
                 folder_id = folder['id']
@@ -63,13 +70,21 @@ class SyncthingWatcher:
             params['since'] = since
         
         try:
-            response = self.session.get(
-                f"{self.api_url}/rest/events",
-                params=params,
-                timeout=60  # Long polling timeout
-            )
-            response.raise_for_status()
-            return response.json()
+            # Create new session for each request to prevent memory accumulation
+            with requests.Session() as session:
+                session.headers.update(self.headers)
+                response = session.get(
+                    f"{self.api_url}/rest/events",
+                    params=params,
+                    timeout=60  # Long polling timeout
+                )
+                response.raise_for_status()
+                events = response.json()
+                
+            # Explicitly clean up
+            del response
+            return events
+            
         except requests.exceptions.Timeout:
             return []  # Normal timeout, no events
         except Exception as e:
@@ -108,6 +123,9 @@ class SyncthingWatcher:
                 print(f"  ✗ Error fixing timestamps for {folder_label}", file=sys.stderr)
                 if result.stderr:
                     print(f"    {result.stderr}", file=sys.stderr)
+            
+            # Explicitly clean up subprocess output
+            del result
                     
         except subprocess.TimeoutExpired:
             print(f"  ✗ Timeout fixing timestamps for {folder_label}", file=sys.stderr)
@@ -152,9 +170,23 @@ class SyncthingWatcher:
                         folder_label = self.folder_paths[folder_id]['label']
                         print(f"  Folder complete: {folder_label} (will fix in {self.delay}s)")
     
+    def periodic_cleanup(self):
+        """Periodically clean up memory."""
+        self.events_processed += 1
+        
+        # Every 1000 events, force garbage collection
+        if self.events_processed % 1000 == 0:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Performing periodic cleanup (processed {self.events_processed} events)")
+            gc.collect()
+            
+        # Every hour (approximately 3600 events), reload folder config
+        if self.events_processed % 3600 == 0:
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Reloading folder configuration")
+            self.load_folders()
+    
     def run(self):
         """Main event loop."""
-        print(f"\nSyncthing Timestamp Watcher Started")
+        print(f"\nSyncthing Timestamp Watcher Started (Fixed Version)")
         print(f"API URL: {self.api_url}")
         print(f"Delay before fix: {self.delay} seconds")
         print(f"Monitoring {len(self.folder_paths)} folders\n")
@@ -164,6 +196,7 @@ class SyncthingWatcher:
         events = self.get_events(0)
         if events:
             self.last_event_id = events[-1].get('id', 0)
+        del events  # Clean up immediately
         
         while self.running:
             try:
@@ -177,18 +210,25 @@ class SyncthingWatcher:
                     if event_id > self.last_event_id:
                         self.last_event_id = event_id
                 
+                # Clean up events after processing
+                del events
+                
                 # Process pending fixes
                 self.process_pending_fixes()
                 
+                # Periodic cleanup
+                self.periodic_cleanup()
+                
                 # Small delay to prevent busy loop
-                if not events:
-                    time.sleep(1)
+                time.sleep(1)
                     
             except KeyboardInterrupt:
                 break
             except Exception as e:
                 print(f"Error in main loop: {e}", file=sys.stderr)
                 time.sleep(5)
+                # Force cleanup on errors
+                gc.collect()
         
         print("\nStopping watcher...")
     
